@@ -1,94 +1,213 @@
 """Shortest path solver for the make.fun harness.
 
-Input /input/<id>.in: one case, first line N M Q, then M edges
-u v w, then Q queries s t. Output Q lines, distance or -1.
-Grouped Dijkstra: queries sharing a source run one search,
-stopping once every target of that source is settled.
-Zero weights handled by a deque search when present.
+Input /input/<id>.in: N M Q, then M directed edges u v w,
+then Q queries s t. Output Q lines, distance or -1.
+
+Fast paths: C-speed int parsing, packed-integer adjacency,
+queries grouped by the rarer endpoint (reverse graph when
+targets are fewer than sources), Dial buckets with a pending
+heap for integer weights up to 4096, packed-integer binary
+heap otherwise, and bidirectional search when every query
+has its own source and target.
 """
 import glob
 import heapq
 import os
 import sys
-from collections import deque
+
+INF = 1 << 62
 
 
-def build_graph(node_count, edges):
-    graph = [[] for _ in range(node_count)]
-    has_zero = False
-    for start, end, weight in edges:
-        if start == end:
-            continue
-        graph[start].append((end, weight))
-        if weight == 0:
-            has_zero = True
-    return graph, has_zero
+def build_adj(n, us, vs, ws, wshift):
+    adj = [[] for _ in range(n)]
+    for u, v, w in zip(us, vs, ws):
+        adj[u].append((v << wshift) | w)
+    return adj
 
 
-def dijkstra(graph, source, targets):
-    dist = {source: 0}
-    heap = [(0, source)]
-    remaining = set(targets)
-    settled = {}
+def dial(adj, n, source, wanted, maxw, wshift, wmask):
+    dist = [INF] * n
+    dist[source] = 0
+    is_target = bytearray(n)
+    remaining = 0
+    for t in wanted:
+        if not is_target[t]:
+            is_target[t] = 1
+            remaining += 1
+    found = {}
+    size = maxw + 1
+    buckets = [[] for _ in range(size)]
+    buckets[0].append(source)
+    pending = [0]
+    push = heapq.heappush
+    pop = heapq.heappop
+    while pending and remaining:
+        cur = pop(pending)
+        cur_idx = cur % size
+        bucket = buckets[cur_idx]
+        while bucket:
+            u = bucket.pop()
+            if dist[u] != cur:
+                continue
+            if is_target[u]:
+                found[u] = cur
+                is_target[u] = 0
+                remaining -= 1
+                if not remaining:
+                    return found
+            for p in adj[u]:
+                w = p & wmask
+                nd = cur + w
+                v = p >> wshift
+                if nd < dist[v]:
+                    dist[v] = nd
+                    idx = cur_idx + w
+                    if idx >= size:
+                        idx -= size
+                    b = buckets[idx]
+                    if not b:
+                        push(pending, nd)
+                    b.append(v)
+    return found
+
+
+def heap_search(adj, n, source, wanted, wshift, wmask):
+    dist = [INF] * n
+    dist[source] = 0
+    is_target = bytearray(n)
+    remaining = 0
+    for t in wanted:
+        if not is_target[t]:
+            is_target[t] = 1
+            remaining += 1
+    found = {}
+    shift = max(1, n.bit_length())
+    mask = (1 << shift) - 1
+    heap = [source]
+    push = heapq.heappush
+    pop = heapq.heappop
     while heap and remaining:
-        cost, node = heapq.heappop(heap)
-        if cost != dist.get(node):
+        key = pop(heap)
+        u = key & mask
+        du = key >> shift
+        if du != dist[u]:
             continue
-        if node in remaining:
-            settled[node] = cost
-            remaining.discard(node)
+        if is_target[u]:
+            found[u] = du
+            is_target[u] = 0
+            remaining -= 1
             if not remaining:
                 break
-        for nxt, weight in graph[node]:
-            cand = cost + weight
-            if cand < dist.get(nxt, 1 << 62):
-                dist[nxt] = cand
-                heapq.heappush(heap, (cand, nxt))
-    return settled
+        for p in adj[u]:
+            nd = du + (p & wmask)
+            v = p >> wshift
+            if nd < dist[v]:
+                dist[v] = nd
+                push(heap, (nd << shift) | v)
+    return found
 
 
-def zero_one_bfs(graph, source, targets):
-    dist = {source: 0}
-    queue = deque([source])
-    in_queue = {source}
-    while queue:
-        node = queue.popleft()
-        in_queue.discard(node)
-        base = dist[node]
-        for nxt, weight in graph[node]:
-            cand = base + weight
-            if cand < dist.get(nxt, 1 << 62):
-                dist[nxt] = cand
-                if nxt not in in_queue:
-                    if weight == 0:
-                        queue.appendleft(nxt)
-                    else:
-                        queue.append(nxt)
-                    in_queue.add(nxt)
-    return {t: dist[t] for t in targets if t in dist}
+def bidirectional(fwd, rev, n, s, t, wshift, wmask):
+    if s == t:
+        return 0
+    df = [INF] * n
+    db = [INF] * n
+    df[s] = 0
+    db[t] = 0
+    shift = max(1, n.bit_length())
+    mask = (1 << shift) - 1
+    hf = [s]
+    hb = [t]
+    best = INF
+    push = heapq.heappush
+    pop = heapq.heappop
+    while hf and hb:
+        topf = hf[0] >> shift
+        topb = hb[0] >> shift
+        if topf + topb >= best:
+            break
+        if topf <= topb:
+            key = pop(hf)
+            u = key & mask
+            du = key >> shift
+            if du != df[u]:
+                continue
+            if du + db[u] < best:
+                best = du + db[u]
+            for p in fwd[u]:
+                nd = du + (p & wmask)
+                v = p >> wshift
+                if nd < df[v]:
+                    df[v] = nd
+                    push(hf, (nd << shift) | v)
+                    if nd + db[v] < best:
+                        best = nd + db[v]
+        else:
+            key = pop(hb)
+            u = key & mask
+            du = key >> shift
+            if du != db[u]:
+                continue
+            if du + df[u] < best:
+                best = du + df[u]
+            for p in rev[u]:
+                nd = du + (p & wmask)
+                v = p >> wshift
+                if nd < db[v]:
+                    db[v] = nd
+                    push(hb, (nd << shift) | v)
+                    if nd + df[v] < best:
+                        best = nd + df[v]
+    return -1 if best >= INF else best
 
 
 def solve(data):
-    numbers = iter(data.split())
-    node_count = int(next(numbers))
-    edge_count = int(next(numbers))
-    query_count = int(next(numbers))
-    edges = [(int(next(numbers)), int(next(numbers)),
-              int(next(numbers))) for _ in range(edge_count)]
-    queries = [(int(next(numbers)), int(next(numbers)))
-               for _ in range(query_count)]
-    # Queries from a node to itself are always zero.
-    graph, has_zero = build_graph(node_count, edges)
-    by_source = {}
-    for index, (source, target) in enumerate(queries):
-        by_source.setdefault(source, []).append((index, target))
-    answers = ["-1"] * query_count
-    search = zero_one_bfs if has_zero else dijkstra
-    for source, wanted in by_source.items():
-        found = search(graph, source, [t for _, t in wanted])
-        for index, target in wanted:
-            if target in found:
-                answers[index] = str(found[target])
+    nums = list(map(int, data.split()))
+    n, m, q = nums[0], nums[1], nums[2]
+    qbase = 3 + 3 * m
+    sources = nums[qbase::2][:q]
+    targets = nums[qbase + 1::2][:q]
+    answers = ["-1"] * q
+    us = nums[3:qbase:3]
+    vs = nums[4:qbase:3]
+    ws = nums[5:qbase:3]
+    maxw = max(ws) if ws else 0
+    wshift = max(1, maxw.bit_length())
+    wmask = (1 << wshift) - 1
+    distinct_s = len(set(sources))
+    distinct_t = len(set(targets))
+
+    # One query per endpoint pair: bidirectional usually explores
+    # far less than a one-to-many search per source.
+    if q <= 64 and distinct_s == q and distinct_t == q and m > 4000:
+        fwd = build_adj(n, us, vs, ws, wshift)
+        rev = build_adj(n, vs, us, ws, wshift)
+        for idx in range(q):
+            ans = bidirectional(fwd, rev, n, sources[idx], targets[idx],
+                                  wshift, wmask)
+            answers[idx] = str(ans)
+        return "\n".join(answers) + "\n"
+
+    reverse = distinct_t < distinct_s
+    adj = build_adj(n, vs, us, ws, wshift) if reverse else \
+        build_adj(n, us, vs, ws, wshift)
+    groups = {}
+    if reverse:
+        for idx in range(q):
+            groups.setdefault(targets[idx], []).append((idx, sources[idx]))
+    else:
+        for idx in range(q):
+            groups.setdefault(sources[idx], []).append((idx, targets[idx]))
+    use_dial = maxw <= 4096
+    for start, wanted in groups.items():
+        wanted_targets = [t for _, t in wanted]
+        if use_dial:
+            found = dial(adj, n, start, wanted_targets, maxw, wshift, wmask)
+        else:
+            found = heap_search(adj, n, start, wanted_targets, wshift, wmask)
+        for idx, t in wanted:
+            if t in found:
+                answers[idx] = str(found[t])
     return "\n".join(answers) + "\n"
 
 
